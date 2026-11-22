@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { definePlugin, runWorker, type PluginContext } from "@paperclipai/plugin-sdk";
+import { PLUGIN_RPC_ERROR_CODES, definePlugin, runWorker, type PluginContext } from "@paperclipai/plugin-sdk";
 import {
   DEFAULT_LIMITS, ROUTINES, claimsLegacyFlags, decide, isOverLimit, isRoutineKey, managedRoutines, parseGateConfig, takeLegacyFlags, toFlags,
   toRelease, type GateConfig, type GateLimits, type RoutineFlags, warnsForMissingSetting, weekLimit,
@@ -14,6 +14,11 @@ const LIMITS_KEY = { scopeKind: "instance" as const, stateKey: "gate-settings" }
 const flagsKey = (companyId: string) => ({ scopeKind: "company" as const, scopeId: companyId, stateKey: "gate-routines" });
 const USAGE_FILE = process.env.CLAUDE_USAGE_FILE?.trim() || join(homedir(), ".paperclip-dev", "claude-usage.json");
 const SIGNED_OUT = "Run `claude` on this machine to sign in or refresh your login, then check again.";
+
+// The host restarts this worker when a company's settings are saved, which clears this set.
+const unconfigured = new Set<string>();
+const isScopeDenied = (err: unknown) =>
+  (err as { code?: unknown } | null)?.code === PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED;
 
 let lastGood: Extract<UsageResult, { status: "ok" }> | null = null;
 let cached: { expires: number; result: Promise<UsageResult> } | null = null;
@@ -109,6 +114,7 @@ async function applyGate(ctx: PluginContext, companyId: string, result: UsageRes
   try {
     config = await readConfig(ctx, companyId);
   } catch (err) {
+    if (isScopeDenied(err)) unconfigured.add(companyId);
     const message = "No settings readable for a company, so its routines aren't gated";
     const meta = { companyId, error: String(err) };
     if (warnsForMissingSetting(companyId)) warnOnce(ctx, `settings:${companyId}`, message, meta);
@@ -197,7 +203,7 @@ function tick(ctx: PluginContext, change: Change = {}) {
     }
     const result = await getUsage();
     await publishUsage(result, limits).catch((err) => ctx.logger.warn("Writing the usage file failed", { error: String(err) }));
-    const companies = change.flags ? [change.flags.companyId] : await companyIds(ctx);
+    const companies = change.flags ? [change.flags.companyId] : (await companyIds(ctx)).filter((id) => !unconfigured.has(id));
     for (const companyId of companies) {
       await applyGate(ctx, companyId, result, limits).catch((err) =>
         ctx.logger.warn("Usage gate failed for a company", { companyId, error: String(err) }));
