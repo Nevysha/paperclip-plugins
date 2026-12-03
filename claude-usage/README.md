@@ -19,7 +19,7 @@ The panel has two usage limits, one for the 5-hour session and one for the week,
 
 - A plugin can only pause routines it owns, so the routines are declared in the plugin itself, from `setup.json` (see below). New routines are created on the next check after a rebuild.
 - Each company picks which of these routines it runs, with which assignee and project, in the plugin settings (see below). The plugin re-applies the assignee and project on every check.
-- The limits are shared by the whole instance, and the panel shows them on every page. Which routines are checked is saved per company, so the routines show only on a company's pages.
+- The limits are shared by the whole instance, and the panel shows them on every page. Which routines are checked is saved per company, so the routines show only on a company's pages. A change in the panel applies to the company of the page right away, and to the other companies on the next check, within 5 minutes, because Paperclip lets the panel act only on that one company.
 - A routine you paused by hand stays paused. If you resume one while usage is over the limit, the next check pauses it again.
 - If usage can't be read, routines the plugin paused resume, so a broken login can't silently stop them.
 - It only stops new scheduled runs, not work already running.
@@ -77,7 +77,7 @@ For example:
 Set `"routines": []` to stop the `setup.json` company's routines through the settings.
 
 The plugin runs its checks for every company, so it needs the `companies.read` capability.
-Unattended checks need a config row for the company, or Paperclip denies them with "company context is required". A company without one is skipped. For the `setup.json` company, the plugin logs a warning once. Set `"warnForMissingCompanySetting": true` in `setup.json` to get the warning for every company. After a reinstall, set it with `POST /api/plugins/nevysha.claude-usage/config` and `{"companyId":"...","configJson":{}}`.
+Unattended checks need a config row for the company, or Paperclip denies them with "company context is required". A company without one is skipped until its settings are saved. For the `setup.json` company, the plugin logs a warning once. Set `"warnForMissingCompanySetting": true` in `setup.json` to get the warning for every company. After a reinstall, set it with `POST /api/plugins/nevysha.claude-usage/config` and `{"companyId":"...","configJson":{}}`.
 
 When a company's settings stop listing a routine that the plugin paused, the next check resumes it and stops managing it.
 

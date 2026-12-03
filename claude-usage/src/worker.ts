@@ -15,7 +15,8 @@ const flagsKey = (companyId: string) => ({ scopeKind: "company" as const, scopeI
 const USAGE_FILE = process.env.CLAUDE_USAGE_FILE?.trim() || join(homedir(), ".paperclip-dev", "claude-usage.json");
 const SIGNED_OUT = "Run `claude` on this machine to sign in or refresh your login, then check again.";
 
-// The host restarts this worker when a company's settings are saved, which clears this set.
+// Companies the host refused to the scheduled check, because they have no plugin settings saved.
+// The check skips them until their settings are saved (onConfigChanged) or the worker restarts.
 const unconfigured = new Set<string>();
 const isScopeDenied = (err: unknown) =>
   (err as { code?: unknown } | null)?.code === PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED;
@@ -109,12 +110,13 @@ async function publishUsage(result: UsageResult, limits: GateLimits) {
 }
 
 /** Pauses or resumes the company's configured routines. No agent runs, so this costs no Claude usage. */
-async function applyGate(ctx: PluginContext, companyId: string, result: UsageResult, limits: GateLimits) {
+async function applyGate(ctx: PluginContext, companyId: string, result: UsageResult, limits: GateLimits, scheduled: boolean) {
   let config: GateConfig;
   try {
     config = await readConfig(ctx, companyId);
   } catch (err) {
-    if (isScopeDenied(err)) unconfigured.add(companyId);
+    // Only a refusal to the scheduled check means the company has no settings; an action is refused any other company.
+    if (scheduled && isScopeDenied(err)) unconfigured.add(companyId);
     const message = "No settings readable for a company, so its routines aren't gated";
     const meta = { companyId, error: String(err) };
     if (warnsForMissingSetting(companyId)) warnOnce(ctx, `settings:${companyId}`, message, meta);
@@ -182,30 +184,34 @@ async function companyIds(ctx: PluginContext): Promise<string[]> {
   }
 }
 
-interface Change {
-  limits?: (limits: GateLimits) => GateLimits;
-  flags?: { companyId: string; apply: (flags: RoutineFlags) => RoutineFlags };
-}
+/**
+ * A change from the panel. The host lets an action reach only the company of the page it was run from,
+ * so the action gates that company alone (none without one), and the scheduled check gates the others.
+ */
+type Change =
+  | { companyId: string | null; limits: (limits: GateLimits) => GateLimits }
+  | { companyId: string; flags: (flags: RoutineFlags) => RoutineFlags };
 
 // Ticks run one at a time, so a settings change can't race a scheduled check.
 let queue: Promise<unknown> = Promise.resolve();
-function tick(ctx: PluginContext, change: Change = {}) {
+function tick(ctx: PluginContext, change?: Change) {
   const run = queue.then(async () => {
     let limits = await readLimits(ctx);
-    if (change.limits) {
+    if (change && "limits" in change) {
       limits = change.limits(limits);
       const saved = (await ctx.state.get(LIMITS_KEY)) as Record<string, unknown> | null;
       await ctx.state.set(LIMITS_KEY, { ...saved, ...limits });
     }
-    if (change.flags) {
-      const { companyId, apply } = change.flags;
-      await ctx.state.set(flagsKey(companyId), apply(await readFlags(ctx, companyId, true)));
+    if (change && "flags" in change) {
+      await ctx.state.set(flagsKey(change.companyId), change.flags(await readFlags(ctx, change.companyId, true)));
     }
     const result = await getUsage();
     await publishUsage(result, limits).catch((err) => ctx.logger.warn("Writing the usage file failed", { error: String(err) }));
-    const companies = change.flags ? [change.flags.companyId] : (await companyIds(ctx)).filter((id) => !unconfigured.has(id));
+    const companies = change
+      ? (change.companyId ? [change.companyId] : [])
+      : (await companyIds(ctx)).filter((id) => !unconfigured.has(id));
     for (const companyId of companies) {
-      await applyGate(ctx, companyId, result, limits).catch((err) =>
+      await applyGate(ctx, companyId, result, limits, !change).catch((err) =>
         ctx.logger.warn("Usage gate failed for a company", { companyId, error: String(err) }));
     }
   });
@@ -251,25 +257,37 @@ const plugin = definePlugin({
       const { key, enabled } = params;
       const configured = managedRoutines(await readConfig(ctx, companyId)).some((r) => r.key === key);
       if (!isRoutineKey(key) || !configured || typeof enabled !== "boolean") throw new Error("Unknown routine or value");
-      await tick(ctx, { flags: { companyId, apply: (f) => ({ ...f, enabled: { ...f.enabled, [key]: enabled } }) } });
+      await tick(ctx, { companyId, flags: (f) => ({ ...f, enabled: { ...f.enabled, [key]: enabled } }) });
       return gateView(ctx, companyId);
     });
     ctx.actions.register("setPauseAtPercent", async (params) => {
       const companyId = optionalCompany(params);
       const percent = validPercent(params.percent);
-      await tick(ctx, { limits: (l) => ({ ...l, pauseAtPercent: percent }) });
+      await tick(ctx, { companyId, limits: (l) => ({ ...l, pauseAtPercent: percent }) });
       return gateView(ctx, companyId);
     });
     ctx.actions.register("setWeekPauseAtPercent", async (params) => {
       const companyId = optionalCompany(params);
       const percent = validPercent(params.percent);
-      await tick(ctx, { limits: (l) => ({ ...l, weekPauseAtPercent: percent }) });
+      await tick(ctx, { companyId, limits: (l) => ({ ...l, weekPauseAtPercent: percent }) });
       return gateView(ctx, companyId);
     });
 
     const check = () => tick(ctx).catch((err) => ctx.logger.warn("Usage check failed", { error: String(err) }));
     void check();
     setInterval(check, PUBLISH_MS).unref();
+  },
+
+  // Each company's settings are read on every check, and nothing else is kept per worker, so one worker serves them all.
+  multiCompanyConfig: true,
+
+  // The host calls this when a company's settings are saved, instead of restarting the worker, and lets the
+  // scheduled check reach that company from then on. It runs after the tick in progress, so a refusal that
+  // tick is still handling can't put the company back on the list.
+  async onConfigChanged(_config, context) {
+    const companyId = context?.companyId;
+    if (!companyId) return;
+    queue = queue.then(() => { unconfigured.delete(companyId); });
   },
 
   async onHealth() {

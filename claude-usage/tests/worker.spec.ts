@@ -32,7 +32,7 @@ async function startWorker(configGet: (companyId?: string) => Promise<Record<str
   harness.seed({ companies: ["c-open", "c-shut", "c-flaky"].map((id) => ({ id }) as Company) });
   const get = vi.spyOn(harness.ctx.config, "get").mockImplementation(configGet);
   await plugin.definition.setup(harness.ctx);
-  return { get, scheduledTick: () => ticks[0]() };
+  return { get, harness, plugin, scheduledTick: () => ticks[0]() };
 }
 
 const rpcError = (code: number) => Object.assign(new Error("refused"), { code });
@@ -50,6 +50,40 @@ describe("scheduled check", () => {
     expect(callsFor(get, "c-open")).toBe(3);
     expect(callsFor(get, "c-flaky")).toBe(3);
     expect(callsFor(get, "c-shut")).toBe(1);
+  });
+
+  it("reads a skipped company again once its settings are saved", async () => {
+    let shutSaved = false;
+    const { get, plugin, scheduledTick } = await startWorker(async (companyId) => {
+      if (companyId === "c-shut" && !shutSaved) throw rpcError(PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED);
+      return {};
+    });
+    await scheduledTick();
+    expect(callsFor(get, "c-shut")).toBe(1);
+    shutSaved = true;
+    await plugin.definition.onConfigChanged?.({}, { companyId: "c-shut" });
+    await scheduledTick();
+    expect(callsFor(get, "c-shut")).toBe(2);
+  });
+});
+
+describe("limit change from the panel", () => {
+  it("gates only the page's company, without skipping the others in the scheduled check", async () => {
+    // Like the host: an action run from c-open's page may read only c-open.
+    let actionCompany: string | null = null;
+    const { get, harness, scheduledTick } = await startWorker(async (companyId) => {
+      if (actionCompany && companyId !== actionCompany) throw rpcError(PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED);
+      return {};
+    });
+    await scheduledTick();
+    get.mockClear();
+    actionCompany = "c-open";
+    await harness.performAction("setPauseAtPercent", { companyId: "c-open", percent: 80 });
+    actionCompany = null;
+    expect(get.mock.calls.every(([id]) => id === "c-open")).toBe(true);
+    get.mockClear();
+    await scheduledTick();
+    expect(["c-open", "c-shut", "c-flaky"].map((id) => callsFor(get, id))).toEqual([1, 1, 1]);
   });
 });
 
